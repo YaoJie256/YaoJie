@@ -7,6 +7,7 @@ from datetime import date, datetime, time
 import xlrd
 
 from standardize_2021 import (
+    month_day_number,
     choose_coordinates,
     disaster_situation,
     extract_place,
@@ -37,6 +38,13 @@ class CoordinateTests(unittest.TestCase):
         self.assertAlmostEqual(parse_dms("112°32｀54〃"), 112.54833333, places=6)
         self.assertAlmostEqual(parse_dms("109〫09′11″"), 109 + 9 / 60 + 11 / 3600, places=6)
         self.assertAlmostEqual(parse_dms("113.02′54″"), 113 + 2 / 60 + 54 / 3600, places=6)
+        self.assertAlmostEqual(parse_dms("28″57′39″"), 28 + 57 / 60 + 39 / 3600, places=6)
+        self.assertAlmostEqual(parse_dms("29′00′39″"), 29 + 39 / 3600, places=6)
+
+    def test_missing_longitude_hundreds(self):
+        jd, wd, issues = choose_coordinates("11°38′26″", "27°35′39″", "", "")
+        self.assertEqual(jd, round_half_up(111 + 38 / 60 + 26 / 3600, 6))
+        self.assertTrue(any(item[0] == "经度缺少百位" for item in issues))
 
     def test_packed_dms_and_overflow(self):
         jd, wd, issues = choose_coordinates(1104651.85, 291317.34, 110.78106944, 29.22148333)
@@ -90,6 +98,9 @@ class TimeAndGradeTests(unittest.TestCase):
         parsed, clock, note = parse_date("2021年8月24日", 0)
         self.assertEqual(parse_date(datetime(2018, 1, 6), 0)[0], date(2018, 1, 6))
         self.assertEqual(parse_time(time(6, 0), 0)[:2], (6, 0))
+        self.assertEqual(month_day_number(6.21), (6, 21))
+        self.assertEqual(month_day_number(6.27), (6, 27))
+        self.assertIsNone(month_day_number(42367.0))
         self.assertEqual(parsed, date(2021, 8, 24))
         self.assertIsNone(clock)
         self.assertIsNone(note)

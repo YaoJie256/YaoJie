@@ -135,7 +135,7 @@ COORD_TOLERANCE_DEG = 0.001
 # 诱发因素词表。按原文出现位置排序，同一类只记一次。
 YFYS_PATTERNS = [
     ("降雨", re.compile(r"降雨|暴雨|雨水|大雨|降水|雨季|下雨|隆雨")),
-    ("切坡", re.compile(r"切坡|切破|临坡|开挖坡|开挖边坡|削坡|坡脚|高切坡|人工切坡|修路|修道|修公路")),
+    ("切坡", re.compile(r"切坡|切破|临坡|开挖坡|开挖边坡|削坡|坡脚|高切坡|人工切坡|人工开挖|修路|修道|修公路")),
     ("地下采掘", re.compile(r"采空|采矿|矿业|地下采掘|爆破")),
     ("水事活动", re.compile(r"地下水|抽排|抽取|抽水|打水井|打井|抽井|钻井|水位|渗水|水渠|渠道")),
     ("加载", re.compile(r"加载|堆载")),
@@ -179,7 +179,8 @@ def parse_dms(text):
     """度分秒或已经是十进制的经纬度文本。解析失败返回 None。"""
     if text is None or str(text).strip() == "":
         return None
-    compact = re.sub(r"\s+", "", str(text).strip())
+    compact = re.sub(r"[\x00-\x1f\x7f]", "", str(text).strip())
+    compact = re.sub(r"\s+", "", compact)
     compact = (
         compact.replace("。", "°")
         .replace("º", "°")
@@ -193,6 +194,15 @@ def parse_dms(text):
     for char in "″“”＂〃〞〟":
         compact = compact.replace(char, '"')
     compact = compact.replace("分", "'").replace("秒", '"').replace("''", '"')
+    # 28″57′39″：度符号写成了秒符号。29′00′39″：缺度符号。
+    misplaced_degree = re.fullmatch(r"(\d+)\"(\d+)'(\d+)\"?", compact)
+    if misplaced_degree and "°" not in compact:
+        degrees, minutes, seconds = misplaced_degree.groups()
+        return int(degrees) + int(minutes) / 60.0 + float(seconds) / 3600.0
+    missing_degree = re.fullmatch(r"(\d+)'(\d+)'(\d+)\"?", compact)
+    if missing_degree and "°" not in compact:
+        degrees, minutes, seconds = missing_degree.groups()
+        return int(degrees) + int(minutes) / 60.0 + float(seconds) / 3600.0
     # 113.02′54″：小数点代替了度符号。
     dotted_degree = re.fullmatch(r"(\d{2,3})\.(\d{1,2})'(\d{1,2}(?:\.\d*)?)\"?", compact)
     if dotted_degree:
@@ -323,6 +333,21 @@ def choose_coordinates(lon_text, lat_text, x_value, y_value):
         ))
 
     dms_swapped = False
+    if (
+        lon_dms is not None and lat_dms is not None
+        and 10 <= lon_dms < 20
+        and in_range(lat_dms, HUNAN_LAT)
+        and in_range(lon_dms + 100, HUNAN_LON)
+    ):
+        lon_dms += 100
+        issues.append((
+            "经度缺少百位",
+            "经度坐标",
+            source,
+            "已加 100 度",
+            "经度只有 11° 量级，纬度已在湖南。按湖南经度补上百位",
+        ))
+
     if lon_dms is not None and lat_dms is not None and looks_swapped(lon_dms, lat_dms):
         lon_dms, lat_dms = lat_dms, lon_dms
         dms_swapped = True
@@ -417,6 +442,19 @@ def project_cgcs2000(lon, lat):
         _TRANSFORMERS[zone] = Transformer.from_crs(4490, 4488 + zone, always_xy=True)
     easting, northing = _TRANSFORMERS[zone].transform(lon, lat)
     return zone, round_half_up(easting, 2), round_half_up(northing, 2)
+
+
+def month_day_number(value):
+    """6.21 这类小于 13 的日期序列，按月.日理解。"""
+    if isinstance(value, bool) or not isinstance(value, float):
+        return None
+    if not (1 <= value < 13):
+        return None
+    month = int(value)
+    day = int(round((value - month) * 100))
+    if 1 <= month <= 12 and 1 <= day <= 31:
+        return month, day
+    return None
 
 
 def parse_date(value, datemode):
@@ -544,6 +582,8 @@ def normalize_cause(text):
         notes.append("原文“切破”按“切坡”归并")
     if "隆雨" in raw:
         notes.append("原文“隆雨”按“降雨”归并")
+    if "人工开挖" in raw and not re.search(r"切坡|切破|削坡", raw):
+        notes.append("原文“人工开挖”按“切坡”归并")
     if re.search(r"修路|修道|修公路", raw) and not re.search(r"切坡|切破|开挖|削坡", raw):
         notes.append("原文“修路/修道/修公路”按“切坡”归并")
     if not ordered:
@@ -933,8 +973,41 @@ def build_records(source_path, expected_year=2021):
             missing_here.append(("X", "X坐标", "没有可用经纬度，投影坐标留空"))
             missing_here.append(("Y", "Y坐标", "没有可用经纬度，投影坐标留空"))
 
-        occurred, date_clock, date_note = parse_date(raw("发生日期"), datemode)
+        raw_date = raw("发生日期")
+        occurred, date_clock, date_note = parse_date(raw_date, datemode)
+        month_day = month_day_number(raw_date)
+        if month_day and (occurred is None or occurred.year <= 1900):
+            try:
+                read_as_month_day = date(expected_year, month_day[0], month_day[1])
+            except ValueError:
+                read_as_month_day = None
+            if read_as_month_day is not None:
+                problems_here.append((
+                    "发生日期按月.日读取",
+                    "FSSJN",
+                    str(raw_date),
+                    read_as_month_day.isoformat(),
+                    "单元格数值是 %s，Excel 读成了 %s。按月.日写入 %d 年" % (
+                        raw_date,
+                        occurred.isoformat() if occurred else "空",
+                        expected_year,
+                    ),
+                ))
+                occurred = read_as_month_day
+                date_clock = None
         year = month = day = None
+        if occurred is not None and occurred.year < 1990:
+            problems_here.append((
+                "发生日期无效",
+                "FSSJN",
+                str(raw_date),
+                "",
+                "换算结果是 %s，不像调查年份，年月日留空" % occurred.isoformat(),
+            ))
+            missing_here.append(("FSSJN", "发生年", "发生日期无效"))
+            missing_here.append(("FSSJY", "发生月", "发生日期无效"))
+            missing_here.append(("FSSJR", "发生日", "发生日期无效"))
+            occurred = None
         if occurred is None:
             problems_here.append(("发生日期无法解析", "FSSJN", str(raw("发生日期")), "", date_note or ""))
             missing_here.append(("FSSJN", "发生年", date_note or "发生日期无法解析"))
@@ -1386,6 +1459,16 @@ def processing_notes(records, problems, missing, shifted, expected_year=2021, na
         ("缺失条数", "%d（含全表字段说明）" % len(missing)),
         ("问题类型", "；".join("%s %d" % (name, problem_counts[name]) for name in problem_counts)),
     ]
+    if expected_year == 2016:
+        lines.extend([
+            ("与2017相同", "没有 X、Y 列，投影只靠经纬度；没有隐患点编号列；地点列是乡镇、村组及具体地点；没有监测预警和是否成功避让列"),
+            ("坐标", "有经纬度对调，已纠正。新化县一批经度写成 11°，纬度已在湖南，已补成 111°。28″57′39″、29′00′39″ 按度分秒换算。仍超出湖南的纬度 38°、22°、20° 和经度 114° 以东的记录留空"),
+            ("时间", "3 条日期单元格是 6.21、6.27、6.28，Excel 读成 1900 年，已按 2016 年的月.日写入。2015 年和 2013 年的日期按原值保留。发生时间“待查”留空"),
+            ("诱发因素", "人工开挖归入切坡"),
+            ("灾情与规模", "灾情等级与伤亡、损失不一致的保留源表等级。地裂缝只有 0.002 km，按千米换算后仍是小型"),
+            ("合计", "记录全部入库。死亡合计 25 人，失踪没有大于 0 的记录，直接损失合计 87802.08 万元。本年工作簿没有透视表可对照"),
+            ("未入库表", "“市县”下拉菜单不是逐条灾情，未写入成果"),
+        ])
     if expected_year == 2017:
         lines.extend([
             ("与2018相同", "没有 X、Y 列，投影只靠经纬度；没有隐患点编号列；地点列是乡镇、村组及具体地点；没有监测预警和是否成功避让列"),
@@ -1508,6 +1591,8 @@ def main(argv):
     out_dir = Path(argv[3]) if len(argv) > 3 else DEFAULT_OUT
     if len(argv) > 4:
         expected_year = int(argv[4])
+    elif "2016" in source.name:
+        expected_year = 2016
     elif "2017" in source.name:
         expected_year = 2017
     elif "2018" in source.name:
