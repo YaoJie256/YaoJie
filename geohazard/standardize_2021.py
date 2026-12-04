@@ -134,10 +134,10 @@ COORD_TOLERANCE_DEG = 0.001
 
 # 诱发因素词表。按原文出现位置排序，同一类只记一次。
 YFYS_PATTERNS = [
-    ("降雨", re.compile(r"降雨|暴雨|雨水|大雨|降水|雨季")),
-    ("切坡", re.compile(r"切坡|切破|开挖坡|开挖边坡|削坡|坡脚|高切坡|人工切坡|修路|修道")),
+    ("降雨", re.compile(r"降雨|暴雨|雨水|大雨|降水|雨季|下雨|隆雨")),
+    ("切坡", re.compile(r"切坡|切破|开挖坡|开挖边坡|削坡|坡脚|高切坡|人工切坡|修路|修道|修公路")),
     ("地下采掘", re.compile(r"采空|采矿|矿业|地下采掘|爆破")),
-    ("水事活动", re.compile(r"地下水|抽排|抽取|打水井|打井")),
+    ("水事活动", re.compile(r"地下水|抽排|抽取|打水井|打井|抽井|钻井|水位|渗水|水渠|渠道")),
     ("加载", re.compile(r"加载|堆载")),
     ("河流侵蚀", re.compile(r"河流侵蚀|河水")),
     ("地震", re.compile(r"地震")),
@@ -185,14 +185,22 @@ def parse_dms(text):
         .replace("º", "°")
         .replace("˚", "°")
         .replace("度", "°")
+        .replace("\ue78e", "°")
     )
-    for char in "′’＇´ˊʹˈ＇":
+    for char in "′’＇´ˊʹˈ＇｀ˋ`":
         compact = compact.replace(char, "'")
     for char in "″“”＂〃〞〟":
         compact = compact.replace(char, '"')
     compact = compact.replace("分", "'").replace("秒", '"').replace("''", '"')
     if re.fullmatch(r"-?\d+(?:\.\d+)?", compact):
         return float(compact)
+    # 26°33″06′：分秒符号写反。
+    swapped_marks = re.fullmatch(
+        r"(-?\d+(?:\.\d+)?)°(\d+(?:\.\d+)?)\"(\d+(?:\.\d+)?)'",
+        compact,
+    )
+    if swapped_marks:
+        compact = "%s°%s'%s\"" % swapped_marks.groups()
     # 112°26′38′ 分秒都用了分号；109°47″03.8″ 分秒都用了秒号。
     if compact.count("'") >= 2 and '"' not in compact:
         compact = compact[::-1].replace("'", '"', 1)[::-1]
@@ -209,10 +217,53 @@ def parse_dms(text):
     degrees = float(matched.group("d"))
     minutes = float(matched.group("m") or 0)
     seconds = float(matched.group("s") or 0)
-    if minutes >= 60 or seconds >= 60:
-        return None
     sign = -1 if degrees < 0 else 1
     return sign * (abs(degrees) + minutes / 60.0 + seconds / 3600.0)
+
+
+def unpack_ddmmss(value):
+    """1104651.85 表示 110°46′51.85″。只接受分、秒都小于 60 的紧凑数字。"""
+    if value is None:
+        return None
+    sign = -1 if value < 0 else 1
+    value = abs(value)
+    if value < 10000:
+        return None
+    degrees = int(value // 10000)
+    minutes = int((value % 10000) // 100)
+    seconds = value % 100
+    if degrees > 180 or minutes >= 60 or seconds >= 60:
+        return None
+    return sign * (degrees + minutes / 60.0 + seconds / 3600.0)
+
+
+def dms_component_overflow(text):
+    if text is None or isinstance(text, (int, float)):
+        return False
+    if not re.search(r"[°º˚度′'\"″]", str(text)):
+        return False
+    numbers = [float(item) for item in re.findall(r"\d+(?:\.\d+)?", str(text))]
+    if len(numbers) >= 2 and numbers[1] >= 60:
+        return True
+    if len(numbers) >= 3 and numbers[2] >= 60:
+        return True
+    return False
+
+
+def read_coord(raw):
+    """返回 (十进制度或 None, 标记)。标记为 ok、packed、overflow、fail。"""
+    number = parse_number(raw)
+    if number is not None and abs(number) >= 10000:
+        unpacked = unpack_ddmmss(number)
+        if unpacked is not None:
+            return unpacked, "packed"
+        return None, "fail"
+    value = parse_dms(raw)
+    if value is None:
+        return None, "fail"
+    if dms_component_overflow(raw):
+        return value, "overflow"
+    return value, "ok"
 
 
 def in_range(value, bounds):
@@ -230,8 +281,8 @@ def choose_coordinates(lon_text, lat_text, x_value, y_value):
     技术要求写明经纬度以度为单位、保留 6 位小数，因此不改成数学弧度。
     """
     issues = []
-    lon_dms = parse_dms(lon_text)
-    lat_dms = parse_dms(lat_text)
+    lon_dms, lon_kind = read_coord(lon_text)
+    lat_dms, lat_kind = read_coord(lat_text)
     x_num = parse_number(x_value)
     y_num = parse_number(y_value)
     source = "经度坐标=%s；纬度坐标=%s；X=%s；Y=%s" % (lon_text, lat_text, x_value, y_value)
@@ -240,6 +291,22 @@ def choose_coordinates(lon_text, lat_text, x_value, y_value):
         issues.append(("度分秒无法解析", "经度坐标", str(lon_text), "", "经度坐标不能换算成十进制度"))
     if lat_dms is None:
         issues.append(("度分秒无法解析", "纬度坐标", str(lat_text), "", "纬度坐标不能换算成十进制度"))
+    if "packed" in (lon_kind, lat_kind):
+        issues.append((
+            "经纬度是度分秒紧凑数字",
+            "经度坐标/纬度坐标",
+            source,
+            "已按度分秒紧凑数字换算",
+            "数值如 1104651.85 表示 110°46′51.85″，不是十进制度",
+        ))
+    if "overflow" in (lon_kind, lat_kind):
+        issues.append((
+            "分或秒超过59",
+            "经度坐标/纬度坐标",
+            source,
+            "已进位换算",
+            "分或秒大于等于 60，按 60 进 1 度或 1 分后换成十进制度",
+        ))
 
     dms_swapped = False
     if lon_dms is not None and lat_dms is not None and looks_swapped(lon_dms, lat_dms):
@@ -390,6 +457,13 @@ def parse_time(value, datemode):
         return hour, minute, None, notes
 
     text = str(value).strip()
+    dated = re.fullmatch(r"1900/(\d{1,2})/(\d{1,2}):(\d{2}):(\d{2})", text)
+    if dated:
+        hour = int(dated.group(3))
+        minute = int(dated.group(4))
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            return hour, minute, None, ["发生时间写成 1900 年日期串，只取其中的时分"]
+        return None, None, None, ["发生时间无法解析：%s" % text]
     normalized = text.replace("：", ":").replace("点", "时").replace("－", "-").replace("—", "-")
     embedded_day = None
     day_match = re.search(r"(\d{1,2})\s*日", normalized)
@@ -438,8 +512,10 @@ def normalize_cause(text):
     notes = []
     if "切破" in raw:
         notes.append("原文“切破”按“切坡”归并")
-    if re.search(r"修路|修道", raw) and not re.search(r"切坡|切破|开挖|削坡", raw):
-        notes.append("原文“修路/修道”按“切坡”归并")
+    if "隆雨" in raw:
+        notes.append("原文“隆雨”按“降雨”归并")
+    if re.search(r"修路|修道|修公路", raw) and not re.search(r"切坡|切破|开挖|削坡", raw):
+        notes.append("原文“修路/修道/修公路”按“切坡”归并")
     if not ordered:
         return "其他", "具体原因不能归入词表，记为“其他”。原文：%s" % raw
     value = "、".join(ordered)
@@ -541,6 +617,8 @@ def normalize_identifier(value):
         return "", "隐患点编号为“%s”，不是统一编号，留空" % text
     if re.fullmatch(r"\d{6,20}", text):
         return text, ""
+    if re.search(r"[\u4e00-\u9fff]", text):
+        return "", "隐患点编号“%s”是人名或文字，疑似填表人、复核人错列，统一编号留空" % text
     return "", "隐患点编号“%s”不是 6–20 位数字，统一编号留空" % text
 
 
@@ -553,7 +631,7 @@ def _clean_group(group):
 
 
 def _extract_group(text):
-    chunks = re.split(r"[、，,]", text)
+    chunks = re.split(r"[、，,/／]", text)
     if len(chunks) > 1:
         found = []
         for chunk in chunks:
@@ -580,6 +658,10 @@ def _extract_group(text):
 
 
 def _extract_village(text):
+    if text.startswith("居委会"):
+        return "居委会", text[len("居委会"):]
+    if text.startswith("社区"):
+        return "社区", text[len("社区"):]
     candidates = []
     for matched in VILLAGE_SUFFIX_RE.finditer(text):
         suffix = matched.group(0)
@@ -667,7 +749,7 @@ def load_template_headers(path):
     return headers
 
 
-def build_records(source_path):
+def build_records(source_path, expected_year=2021):
     book = xlrd.open_workbook(str(source_path))
     sheet = book.sheet_by_index(0)
     headers = [str(sheet.cell_value(0, col)).strip() for col in range(sheet.ncols)]
@@ -685,8 +767,11 @@ def build_records(source_path):
     missing = []
     audits = []
     shifted = 0
+    name_shift = 0
 
     for row in range(1, sheet.nrows):
+        if all(str(sheet.cell_value(row, col)).strip() == "" for col in range(min(8, sheet.ncols))):
+            continue
         excel_row = row + 1
         values = [sheet.cell_value(row, col) for col in range(sheet.ncols)]
 
@@ -740,24 +825,28 @@ def build_records(source_path):
             missing_here.append(("FSSJY", "发生月", date_note or "发生日期无法解析"))
             missing_here.append(("FSSJR", "发生日", date_note or "发生日期无法解析"))
         else:
-            if occurred.year == 2121:
-                corrected = occurred.replace(year=2021)
+            if occurred.year == expected_year + 100:
+                corrected = occurred.replace(year=expected_year)
                 problems_here.append((
                     "发生日期多了100年",
                     "FSSJN",
                     str(raw(0)),
                     corrected.isoformat(),
-                    "序列号换算是 %s，同月日正好比 2021 年多 100 年，按 2021 年写入" % occurred.isoformat(),
+                    "序列号换算是 %s，同月日正好比 %d 年多 100 年，按 %d 年写入" % (
+                        occurred.isoformat(), expected_year, expected_year
+                    ),
                 ))
                 occurred = corrected
             year, month, day = occurred.year, occurred.month, occurred.day
-            if occurred.year != 2021:
+            if occurred.year != expected_year:
                 problems_here.append((
-                    "发生日期不在2021年",
+                    "发生日期不在%d年" % expected_year,
                     "FSSJN",
                     str(raw(0)),
                     occurred.isoformat(),
-                    "调查表名为 2021 年 1–12 月，这条日期是 %s，仍按原日期写入" % occurred.isoformat(),
+                    "调查表名为 %d 年 1–12 月，这条日期是 %s，仍按原日期写入" % (
+                        expected_year, occurred.isoformat()
+                    ),
                 ))
 
         hour, minute, embedded_day, time_notes = parse_time(raw(1), book.datemode)
@@ -789,9 +878,14 @@ def build_records(source_path):
         for reason in place_failed:
             problems_here.append(("行政区提取失败", "WZXZ/WZC/WZZ", place, " / ".join(x for x in (town, village, group) if x), reason))
 
-        identifier, id_note = normalize_identifier(raw(24) if len(values) > 24 else "")
+        raw_identifier = raw(24) if len(values) > 24 else ""
+        identifier, id_note = normalize_identifier(raw_identifier)
         if not identifier:
             missing_here.append(("TYBH", "统一编号", id_note))
+            identifier_text = "" if isinstance(raw_identifier, float) else str(raw_identifier).strip()
+            if identifier_text and identifier_text not in ID_INVALID and re.search(r"[\u4e00-\u9fff]", identifier_text):
+                name_shift += 1
+                problems_here.append(("隐患点编号错位", "TYBH", identifier_text, "", id_note))
 
         cause, cause_note = normalize_cause(raw(11))
         if not cause:
@@ -809,6 +903,14 @@ def build_records(source_path):
             missing_here.append(("GMDJ", "规模等级", grade_note))
         elif magnitude == 0:
             problems_here.append(("灾害规模为0", "GMDJ", "0", grade, "规模为 0 仍按阈值下限计入，请核对是不是没填"))
+        if disaster_type == "地面塌陷" and magnitude is not None and 0 <= magnitude < 1:
+            problems_here.append((
+                "地面塌陷面积异常",
+                "GMDJ",
+                str(raw(14)),
+                grade,
+                "源表单位是 m²，数值小于 1。请核对是不是平方千米，或小数点位错了",
+            ))
         if disaster_type == "地面沉降" and magnitude is not None and magnitude >= 100:
             problems_here.append((
                 "地面沉降面积异常",
@@ -977,17 +1079,29 @@ def build_records(source_path):
         "县": "",
         "具体地点": "",
     })
-    problems.insert(2, {
-        "源表行号": "",
-        "问题类型": "全表：监测预警列错位",
-        "字段": "监测预警类型/是否成功避让点/备注",
-        "源值": "约 %d 行把“是/否”填在监测预警类型，把群测群防填在是否成功避让点" % shifted,
-        "采用值": "这三列不进入标准表",
-        "说明": "标准字段没有这些列。错位没有参与本次填表，避免把错列内容写进成果",
-        "县": "",
-        "具体地点": "",
-    })
-    return records, problems, missing, audits, shifted
+    if shifted:
+        problems.insert(2, {
+            "源表行号": "",
+            "问题类型": "全表：监测预警列错位",
+            "字段": "监测预警类型/是否成功避让点/备注",
+            "源值": "约 %d 行把“是/否”填在监测预警类型，把群测群防填在是否成功避让点" % shifted,
+            "采用值": "这三列不进入标准表",
+            "说明": "标准字段没有这些列。错位没有参与本次填表，避免把错列内容写进成果",
+            "县": "",
+            "具体地点": "",
+        })
+    if name_shift:
+        problems.insert(2, {
+            "源表行号": "",
+            "问题类型": "全表：隐患点编号写成了人名",
+            "字段": "TYBH",
+            "源值": "%d 行的是否为隐患点、隐患点编号是人名，填表人和复核人列为空" % name_shift,
+            "采用值": "统一编号留空",
+            "说明": "这是填表人、复核人向左错了两列。标准表不采用人名当统一编号，逐条见问题清单",
+            "县": "",
+            "具体地点": "",
+        })
+    return records, problems, missing, audits, shifted, name_shift
 
 
 def _styles():
@@ -1074,10 +1188,20 @@ def write_table(path, sheet_name, rows, columns, extra_sheets=None):
     book.save(str(path))
 
 
-def processing_notes(records, problems, missing, shifted):
+def processing_notes(records, problems, missing, shifted, expected_year=2021, name_shift=0):
     type_counts = Counter(row["ZHLX"] for row in records)
     grade_counts = Counter(row["GMDJ"] for row in records)
     problem_counts = Counter(row["问题类型"] for row in problems)
+    fissure_blank = sum(1 for row in records if row["ZHLX"] == "地裂缝" and row["GMDJ"] == "")
+    full_notes = sum(1 for row in problems if str(row["问题类型"]).startswith("全表"))
+    if fissure_blank:
+        fissure_text = "表头单位是 km，数值和单点灾情对不上。按千米、按米会分成不同等级，%d 条规模等级留空" % fissure_blank
+    else:
+        fissure_text = "本年没有地裂缝记录"
+    if shifted:
+        monitor_text = "%d 行的监测预警类型、是否成功避让点、备注错位。标准表不使用这三列" % shifted
+    else:
+        monitor_text = "监测预警类型、是否成功避让点取值正常，没有出现列错位"
     lines = [
         ("记录数", "%d 条源记录全部写入成果，顺序与源表一致" % len(records)),
         ("成果表", "工作表名 hp，字段顺序与《数据标准格式.xls》一致"),
@@ -1097,20 +1221,29 @@ def processing_notes(records, problems, missing, shifted):
         ("规模等级-泥石流", "体积 m³：小型 <1万，中型 1万–10万，大型 10万–50万，特大型 ≥50万。技术要求此灾种无巨型"),
         ("规模等级-地面塌陷", "源单位 m²，先换算 km²：小型 <0.01，中型 0.01–0.1，大型 0.1–1，特大型 1–10，巨型 ≥10"),
         ("规模等级-地面沉降", "源单位 km²：小型 <10，中型 10–100，大型 100–500，巨型 ≥500"),
-        ("规模等级-地裂缝", "表头单位是 km，但这批数值是 20、400、500。按千米和按米会分成不同等级，成果里这 3 条规模等级留空，并写入问题清单"),
+        ("规模等级-地裂缝", fissure_text),
         ("灾情等级", "保留源表填写值。另按死亡+失踪、直接损失就高核算，不一致的记入问题清单，不改源等级"),
         ("灾情核算标准", "特大型：死亡失踪≥30 或损失≥1000万；大型：≥10 人或 ≥500万；中型：≥3 人或 ≥100万；其余小型"),
-        ("诱发因素", "从具体原因归入：降雨、地震、河流侵蚀、冻融、切坡、加载、水事活动、地下采掘、其他"),
-        ("监测预警错位", "%d 行的监测预警类型、是否成功避让点、备注错位。标准表不使用这三列" % shifted),
+        ("诱发因素", "从具体原因归入：降雨、地震、河流侵蚀、冻融、切坡、加载、水事活动、地下采掘、其他。强隆雨按降雨，修公路按切坡"),
+        ("监测预警错位", monitor_text),
+        ("隐患点编号错列", "%d 行把人名写进隐患点编号，统一编号留空" % name_shift),
         ("留空原则", "源表和两份标准说明都找不到的内容留空，并记入缺失清单。不用 0 代替空值"),
-        ("问题条数", "%d（含 3 条全表说明）" % len(problems)),
+        ("问题条数", "%d（含 %d 条全表说明）" % (len(problems), full_notes)),
         ("缺失条数", "%d（含全表字段说明）" % len(missing)),
         ("问题类型", "；".join("%s %d" % (name, problem_counts[name]) for name in problem_counts)),
     ]
+    if expected_year == 2020:
+        lines.extend([
+            ("与2021相同", "度分秒要换成十进制度；源表 X/Y 是十进制经纬度，成果改为投影坐标；省名补成湖南省；乡、村、组从具体地点拆；灾害规模是数量，要换成规模等级；诱发因素按词表归并；统一编号大量缺失；遥感和滑坡结构字段整列没有"),
+            ("与2021不同-列", "2021 年有 535 行监测预警类型、是否成功避让点、备注错位。2020 年这三列是群测群防、无、是、否，没有这种错位。2020 年另有 %d 行把人名写进是否为隐患点和隐患点编号" % name_shift),
+            ("与2021不同-坐标", "2020 年没有经纬度对调。慈利县 20 条是度分秒紧凑数字。另有分或秒大于等于 60、私用字符当度符号、分秒符号写反。2021 年的主要坐标问题是 3 条经纬度对调"),
+            ("与2021不同-灾情", "2020 年有灾情等级与直接损失不一致的记录，成果保留源表等级。2020 年没有地裂缝，因此没有 2021 年那种千米和米互相矛盾。2020 年日期都落在 2020 年，没有 2121 这种整百年偏移"),
+            ("未入库表", "工作簿中的“市县”下拉菜单和“透视表”不是灾情记录，未写入成果。主表末尾空行已跳过"),
+        ])
     return [{"项目": name, "内容": text} for name, text in lines]
 
 
-def validate(records, problems):
+def validate(records, problems, require_swap=True):
     errors = []
     if not records:
         errors.append("没有记录")
@@ -1137,24 +1270,24 @@ def validate(records, problems):
             zone = gk3_zone(record["JD"])
             if int(record["X"] // 1000000) != zone:
                 errors.append("投影带号与经度不一致 %s %s" % (record["JD"], record["X"]))
-    if not swapped_rows:
+    if require_swap and not swapped_rows:
         errors.append("没有识别到任何经纬度对调，与源表不符")
     return errors
 
 
-def run(source_path, template_path, out_dir):
+def run(source_path, template_path, out_dir, expected_year=2021):
     load_template_headers(template_path)
-    records, problems, missing, audits, shifted = build_records(source_path)
-    errors = validate(records, problems)
+    records, problems, missing, audits, shifted, name_shift = build_records(source_path, expected_year)
+    errors = validate(records, problems, require_swap=(expected_year == 2021))
     if errors:
         raise SystemExit("成果校验未通过：\n" + "\n".join(errors[:30]))
     out_dir.mkdir(parents=True, exist_ok=True)
-    standard_path = out_dir / "2021年地质灾害基本情况_标准格式.xls"
-    problem_path = out_dir / "2021年地质灾害_数据问题清单.xls"
-    missing_path = out_dir / "2021年地质灾害_数据缺失清单.xls"
-    audit_path = out_dir / "2021年地质灾害_转换对照.xls"
+    standard_path = out_dir / ("%d年地质灾害基本情况_标准格式.xls" % expected_year)
+    problem_path = out_dir / ("%d年地质灾害_数据问题清单.xls" % expected_year)
+    missing_path = out_dir / ("%d年地质灾害_数据缺失清单.xls" % expected_year)
+    audit_path = out_dir / ("%d年地质灾害_转换对照.xls" % expected_year)
     write_standard(standard_path, records)
-    notes = processing_notes(records, problems, missing, shifted)
+    notes = processing_notes(records, problems, missing, shifted, expected_year, name_shift)
     write_table(
         problem_path,
         "问题清单",
@@ -1192,7 +1325,13 @@ def main(argv):
     source = Path(argv[1]) if len(argv) > 1 else DEFAULT_SOURCE
     template = Path(argv[2]) if len(argv) > 2 else DEFAULT_TEMPLATE
     out_dir = Path(argv[3]) if len(argv) > 3 else DEFAULT_OUT
-    result = run(source, template, out_dir)
+    if len(argv) > 4:
+        expected_year = int(argv[4])
+    elif "2020" in source.name:
+        expected_year = 2020
+    else:
+        expected_year = 2021
+    result = run(source, template, out_dir, expected_year)
     print("records", result["records"])
     print("problems", result["problems"])
     print("missing", result["missing"])

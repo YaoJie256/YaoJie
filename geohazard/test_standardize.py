@@ -31,6 +31,19 @@ class CoordinateTests(unittest.TestCase):
         self.assertAlmostEqual(parse_dms("112 °26′38′"), 112.44388889, places=6)
         self.assertAlmostEqual(parse_dms("111°43′28"), 111.72444444, places=6)
         self.assertAlmostEqual(parse_dms("109°47″03.8″"), 109.78438889, places=6)
+        self.assertAlmostEqual(parse_dms("27°86′50″"), 28.44722222, places=6)
+        self.assertAlmostEqual(parse_dms("111\ue78e37′43″"), 111.62861111, places=6)
+        self.assertAlmostEqual(parse_dms("26°33″06′"), 26.55166667, places=5)
+        self.assertAlmostEqual(parse_dms("112°32｀54〃"), 112.54833333, places=6)
+
+    def test_packed_dms_and_overflow(self):
+        jd, wd, issues = choose_coordinates(1104651.85, 291317.34, 110.78106944, 29.22148333)
+        self.assertEqual(jd, 110.781069)
+        self.assertEqual(wd, 29.221483)
+        self.assertTrue(any(item[0] == "经纬度是度分秒紧凑数字" for item in issues))
+        self.assertFalse(any(item[0] == "度分秒无法解析" for item in issues))
+        _, _, overflow = choose_coordinates("111°10′28″", "27°86′50″", 111.17444444, 28.44722222)
+        self.assertTrue(any(item[0] == "分或秒超过59" for item in overflow))
 
     def test_swap_uses_hunan_range(self):
         jd, wd, issues = choose_coordinates("26°05′45.10″", "112°42′23.87″", 112.70663056, 26.09586111)
@@ -63,6 +76,10 @@ class TimeAndGradeTests(unittest.TestCase):
         self.assertEqual(parse_time("10时3-分", 0)[:2], (10, 3))
         self.assertEqual(parse_time("01:10", 0)[:2], (1, 10))
         self.assertEqual(parse_time("16点30分", 0)[:2], (16, 30))
+        self.assertEqual(parse_time("1900/1/10:00:00", 0)[:2], (0, 0))
+        self.assertEqual(normalize_cause("强隆雨")[0], "降雨")
+        self.assertEqual(normalize_cause("修公路")[0], "切坡")
+        self.assertEqual(normalize_cause("当地居民深水抽井")[0], "水事活动")
 
     def test_text_date(self):
         parsed, clock, note = parse_date("2021年8月24日", 0)
@@ -128,6 +145,8 @@ class PlaceTests(unittest.TestCase):
             ("桂东县人社局办公楼后山坡（琴山社区）", "桂东县", "", "", "琴山社区", ""),
             ("壶天镇中石村2组湘壶连接线西侧水田内、18组旱地内", "", "", "壶天镇", "中石村", "2组、18组"),
             ("茅柳村城背组（桃树窝）、水口组（盆脑）", "", "", "", "茅柳村", "城背组、水口组"),
+            ("三市镇居委会农一组", "", "", "三市镇", "居委会", "农一组"),
+            ("石市镇石玉村石门组/中湾组/秧田组", "", "", "石市镇", "石玉村", "石门组、中湾组、秧田组"),
         ]
         for place, county, city, town, village, group in cases:
             got = extract_place(place, county, city)
@@ -142,7 +161,7 @@ class WorkbookTests(unittest.TestCase):
         source = Path(__file__).resolve().parent / "source" / "2021年1-12月地质灾害基本情况调查表.xls"
         if not source.exists():
             self.skipTest("source workbook is not in the workspace")
-        records, problems, _, _, _ = job.build_records(source)
+        records, problems, _, _, _, _ = job.build_records(source)
         self.assertEqual(len(records), 543)
         first = records[0]
         self.assertEqual(first["ZHLX"], "地面塌陷")
