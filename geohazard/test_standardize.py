@@ -35,6 +35,8 @@ class CoordinateTests(unittest.TestCase):
         self.assertAlmostEqual(parse_dms("111\ue78e37′43″"), 111.62861111, places=6)
         self.assertAlmostEqual(parse_dms("26°33″06′"), 26.55166667, places=5)
         self.assertAlmostEqual(parse_dms("112°32｀54〃"), 112.54833333, places=6)
+        self.assertAlmostEqual(parse_dms("109〫09′11″"), 109 + 9 / 60 + 11 / 3600, places=6)
+        self.assertAlmostEqual(parse_dms("113.02′54″"), 113 + 2 / 60 + 54 / 3600, places=6)
 
     def test_packed_dms_and_overflow(self):
         jd, wd, issues = choose_coordinates(1104651.85, 291317.34, 110.78106944, 29.22148333)

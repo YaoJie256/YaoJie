@@ -135,9 +135,9 @@ COORD_TOLERANCE_DEG = 0.001
 # 诱发因素词表。按原文出现位置排序，同一类只记一次。
 YFYS_PATTERNS = [
     ("降雨", re.compile(r"降雨|暴雨|雨水|大雨|降水|雨季|下雨|隆雨")),
-    ("切坡", re.compile(r"切坡|切破|开挖坡|开挖边坡|削坡|坡脚|高切坡|人工切坡|修路|修道|修公路")),
+    ("切坡", re.compile(r"切坡|切破|临坡|开挖坡|开挖边坡|削坡|坡脚|高切坡|人工切坡|修路|修道|修公路")),
     ("地下采掘", re.compile(r"采空|采矿|矿业|地下采掘|爆破")),
-    ("水事活动", re.compile(r"地下水|抽排|抽取|打水井|打井|抽井|钻井|水位|渗水|水渠|渠道")),
+    ("水事活动", re.compile(r"地下水|抽排|抽取|抽水|打水井|打井|抽井|钻井|水位|渗水|水渠|渠道")),
     ("加载", re.compile(r"加载|堆载")),
     ("河流侵蚀", re.compile(r"河流侵蚀|河水")),
     ("地震", re.compile(r"地震")),
@@ -185,6 +185,7 @@ def parse_dms(text):
         .replace("º", "°")
         .replace("˚", "°")
         .replace("度", "°")
+        .replace("〫", "°")
         .replace("\ue78e", "°")
     )
     for char in "′’＇´ˊʹˈ＇｀ˋ`":
@@ -192,6 +193,11 @@ def parse_dms(text):
     for char in "″“”＂〃〞〟":
         compact = compact.replace(char, '"')
     compact = compact.replace("分", "'").replace("秒", '"').replace("''", '"')
+    # 113.02′54″：小数点代替了度符号。
+    dotted_degree = re.fullmatch(r"(\d{2,3})\.(\d{1,2})'(\d{1,2}(?:\.\d*)?)\"?", compact)
+    if dotted_degree:
+        degrees, minutes, seconds = dotted_degree.groups()
+        return int(degrees) + int(minutes) / 60.0 + float(seconds) / 3600.0
     if re.fullmatch(r"-?\d+(?:\.\d+)?", compact):
         return float(compact)
     # 26°33″06′：分秒符号写反。
@@ -521,7 +527,7 @@ def normalize_cause(text):
         return "", "具体原因为空"
     if raw in {"正在勘查", "待查", "不详", "未知", "有待详查", "待详查"}:
         return "", "具体原因“%s”，原因未查明，诱发因素留空" % raw
-    if raw in {"自然因素", "人为因素"}:
+    if raw in {"自然因素", "人为因素", "自然灾害"}:
         return "", "具体原因只写了“%s”，对不上诱发因素词表，留空" % raw
     found = []
     for name, pattern in YFYS_PATTERNS:
@@ -847,7 +853,7 @@ def load_source_table(path):
             table.append((offset, values))
         return headers, table, 0
     book = xlrd.open_workbook(str(path))
-    sheet = book.sheet_by_index(0)
+    sheet = book.sheet_by_name("主表") if "主表" in book.sheet_names() else book.sheet_by_index(0)
     headers = [str(sheet.cell_value(0, col)).strip() for col in range(sheet.ncols)]
     table = []
     for row in range(1, sheet.nrows):
@@ -1380,6 +1386,15 @@ def processing_notes(records, problems, missing, shifted, expected_year=2021, na
         ("缺失条数", "%d（含全表字段说明）" % len(missing)),
         ("问题类型", "；".join("%s %d" % (name, problem_counts[name]) for name in problem_counts)),
     ]
+    if expected_year == 2017:
+        lines.extend([
+            ("与2018相同", "没有 X、Y 列，投影只靠经纬度；没有隐患点编号列；地点列是乡镇、村组及具体地点；没有监测预警和是否成功避让列"),
+            ("坐标", "多数是度分秒。部分分或秒大于等于 60，已进位。部分用〫代替度符号，已按度符号换算。纬度超出湖南、经纬度为空、或换算后仍不在湖南的记录留空"),
+            ("时间", "日期文本 2017/6/12 已解析。落在 2016 年的记录按原日期写入并列入问题清单"),
+            ("灾情与规模", "灾情等级与伤亡、损失不一致的保留源表等级。地裂缝表头单位是 km，数值过大、按千米和按米等级不同的留空。地面沉降面积达到 100 km² 及以上的按标注单位分级，并列入问题清单"),
+            ("合计核对", "记录 3490 条，死亡合计 33 人，失踪 1 人，直接损失 153116.406 万元，与工作簿透视表总计一致"),
+            ("未入库表", "Sheet2 透视表和“市县”下拉菜单不是逐条灾情，未写入成果"),
+        ])
     if expected_year == 2018:
         lines.extend([
             ("与2019相同", "没有 X、Y 列，投影只靠经纬度；没有隐患点编号列；地点列名是乡镇、村组及具体地点；没有监测预警和是否成功避让，因此没有后两年的那两种列错位"),
@@ -1493,6 +1508,8 @@ def main(argv):
     out_dir = Path(argv[3]) if len(argv) > 3 else DEFAULT_OUT
     if len(argv) > 4:
         expected_year = int(argv[4])
+    elif "2017" in source.name:
+        expected_year = 2017
     elif "2018" in source.name:
         expected_year = 2018
     elif "2019" in source.name:
