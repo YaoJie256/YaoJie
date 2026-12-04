@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 
 import unittest
-from datetime import date
+from datetime import date, datetime, time
 
 import xlrd
 
@@ -86,6 +86,8 @@ class TimeAndGradeTests(unittest.TestCase):
 
     def test_text_date(self):
         parsed, clock, note = parse_date("2021年8月24日", 0)
+        self.assertEqual(parse_date(datetime(2018, 1, 6), 0)[0], date(2018, 1, 6))
+        self.assertEqual(parse_time(time(6, 0), 0)[:2], (6, 0))
         self.assertEqual(parsed, date(2021, 8, 24))
         self.assertIsNone(clock)
         self.assertIsNone(note)
@@ -150,6 +152,10 @@ class PlaceTests(unittest.TestCase):
             ("茅柳村城背组（桃树窝）、水口组（盆脑）", "", "", "", "茅柳村", "城背组、水口组"),
             ("三市镇居委会农一组", "", "", "三市镇", "居委会", "农一组"),
             ("石市镇石玉村石门组/中湾组/秧田组", "", "", "石市镇", "石玉村", "石门组、中湾组、秧田组"),
+            ("宜潭片区黄桥村福十组", "", "", "宜潭片区", "黄桥村", "福十组"),
+            ("大熊山林场蚩尤工区9组", "", "", "大熊山林场", "", "蚩尤工区9组"),
+            ("滔溪镇文溪三、五组", "", "", "滔溪镇", "", "三组、五组"),
+            ("何家洞村何家洞片区2组", "", "", "", "何家洞村", "何家洞片区2组"),
         ]
         for place, county, city, town, village, group in cases:
             got = extract_place(place, county, city)

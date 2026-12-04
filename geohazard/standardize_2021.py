@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 import sys
 from collections import Counter, OrderedDict
-from datetime import date, datetime
+from datetime import date, datetime, time as time_of_day
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
@@ -144,7 +144,7 @@ YFYS_PATTERNS = [
     ("冻融", re.compile(r"冻融")),
 ]
 
-TOWN_RE = re.compile(r"^(?P<town>.+?(?:街道办事处|办事处|街道|管理委员会|管委会|管理区|镇|乡))")
+TOWN_RE = re.compile(r"^(?P<town>.+?(?:街道办事处|办事处|街道|管理委员会|管委会|管理区|片区|林场|镇|乡))")
 VILLAGE_SUFFIX_RE = re.compile(r"居民委员会|村民委员会|居委会|村委会|社区|村(?!民|道|级)")
 GROUP_TOKEN = (
     r"(?:[\u4e00-\u9fff]{0,8}?\d+(?:\.\d+)?组"
@@ -416,6 +416,11 @@ def project_cgcs2000(lon, lat):
 def parse_date(value, datemode):
     if value is None or value == "":
         return None, None, "发生日期为空"
+    if isinstance(value, datetime):
+        clock = (value.hour, value.minute) if (value.hour or value.minute or value.second) else None
+        return value.date(), clock, None
+    if isinstance(value, date):
+        return value, None, None
     if isinstance(value, float):
         try:
             parsed = xlrd.xldate_as_datetime(value, datemode)
@@ -443,6 +448,10 @@ def parse_time(value, datemode):
     notes = []
     if value is None or value == "":
         return None, None, None, ["发生时间为空"]
+    if isinstance(value, time_of_day):
+        return value.hour, value.minute, None, []
+    if isinstance(value, datetime):
+        return value.hour, value.minute, value.day, ["发生时间单元格带有日期，只取时分"]
     if isinstance(value, float):
         if value < 0:
             return None, None, None, ["发生时间是负数"]
@@ -640,12 +649,18 @@ def normalize_identifier(value):
 def _clean_group(group):
     if group.startswith("村"):
         group = group[1:]
-    if "片" in group:
+    if "片" in group and "片区" not in group:
         group = group.split("片")[-1]
     return group
 
 
 def _extract_group(text):
+    paired = re.search(
+        r"([\u4e00-\u9fff]*?)([一二三四五六七八九十\d]+)、([一二三四五六七八九十\d]+)组",
+        text,
+    )
+    if paired and "组" not in paired.group(1):
+        return paired.group(2) + "组、" + paired.group(3) + "组"
     chunks = re.split(r"[、，,/／]", text)
     if len(chunks) > 1:
         found = []
@@ -728,6 +743,9 @@ def extract_place(place, county, city):
     town = ""
     missing = []
     matched = TOWN_RE.match(text)
+    if matched and matched.group("town").endswith(("片区", "林场")) and "村" in matched.group("town"):
+        # “何家洞村何家洞片区”里的片区在村名后面，不当成乡。
+        matched = None
     if matched:
         town = matched.group("town").lstrip("，,、")
         text = text[matched.end():].lstrip("，,、")
@@ -785,6 +803,8 @@ COLUMN_ALIASES = {
     "隐患点编号": ("隐患点编号",),
     "监测预警类型": ("监测预警类型",),
     "是否成功避让点": ("是否成功避让点",),
+    "备注": ("备注",),
+    "复核人": ("复核人",),
 }
 REQUIRED_SOURCE_FIELDS = (
     "发生日期", "发生时间", "省", "市", "县", "具体地点", "经度坐标", "纬度坐标",
@@ -805,10 +825,41 @@ def resolve_columns(headers):
     return found
 
 
-def build_records(source_path, expected_year=2021):
-    book = xlrd.open_workbook(str(source_path))
+def load_source_table(path):
+    """返回表头、带 Excel 行号的数据行、xlrd 日期模式。xlsx 由 openpyxl 读取。"""
+    path = Path(path)
+    if path.suffix.lower() == ".xlsx":
+        import openpyxl
+        workbook = openpyxl.load_workbook(str(path), data_only=True, read_only=True)
+        sheet_name = "主表" if "主表" in workbook.sheetnames else workbook.sheetnames[0]
+        matrix = [list(row) for row in workbook[sheet_name].iter_rows(values_only=True)]
+        workbook.close()
+        headers = [str(cell).strip() if cell not in (None, "") else "" for cell in matrix[0]]
+        while headers and headers[-1] == "":
+            headers.pop()
+        table = []
+        for offset, row in enumerate(matrix[1:], start=2):
+            values = list(row[:len(headers)])
+            if len(values) < len(headers):
+                values.extend([None] * (len(headers) - len(values)))
+            if all(value in (None, "") for value in values[:8]):
+                continue
+            table.append((offset, values))
+        return headers, table, 0
+    book = xlrd.open_workbook(str(path))
     sheet = book.sheet_by_index(0)
     headers = [str(sheet.cell_value(0, col)).strip() for col in range(sheet.ncols)]
+    table = []
+    for row in range(1, sheet.nrows):
+        values = [sheet.cell_value(row, col) for col in range(sheet.ncols)]
+        if all(str(value).strip() == "" for value in values[:8]):
+            continue
+        table.append((row + 1, values))
+    return headers, table, book.datemode
+
+
+def build_records(source_path, expected_year=2021):
+    headers, table, datemode = load_source_table(source_path)
     columns = resolve_columns(headers)
     has_xy = "X" in columns and "Y" in columns
     has_identifier = "隐患点编号" in columns
@@ -820,16 +871,13 @@ def build_records(source_path, expected_year=2021):
     shifted = 0
     name_shift = 0
 
-    for row in range(1, sheet.nrows):
-        if all(str(sheet.cell_value(row, col)).strip() == "" for col in range(min(8, sheet.ncols))):
-            continue
-        excel_row = row + 1
-        values = [sheet.cell_value(row, col) for col in range(sheet.ncols)]
-
+    for excel_row, values in table:
         def raw(name):
             if name not in columns:
                 return ""
             value = values[columns[name]]
+            if value is None:
+                return ""
             if isinstance(value, str):
                 return value.replace("\xa0", " ").replace("\n", "").strip()
             return value
@@ -844,6 +892,15 @@ def build_records(source_path, expected_year=2021):
 
         problems_here = []
         missing_here = []
+        if city == "湘西州":
+            problems_here.append((
+                "市名简写",
+                "WZDS",
+                "湘西州",
+                "湘西土家族苗族自治州",
+                "与同年其余记录的全称对齐",
+            ))
+            city = "湘西土家族苗族自治州"
 
         province = str(raw("省"))
         if province in {"湖南", "湖南省"}:
@@ -870,7 +927,7 @@ def build_records(source_path, expected_year=2021):
             missing_here.append(("X", "X坐标", "没有可用经纬度，投影坐标留空"))
             missing_here.append(("Y", "Y坐标", "没有可用经纬度，投影坐标留空"))
 
-        occurred, date_clock, date_note = parse_date(raw("发生日期"), book.datemode)
+        occurred, date_clock, date_note = parse_date(raw("发生日期"), datemode)
         year = month = day = None
         if occurred is None:
             problems_here.append(("发生日期无法解析", "FSSJN", str(raw("发生日期")), "", date_note or ""))
@@ -902,7 +959,7 @@ def build_records(source_path, expected_year=2021):
                     ),
                 ))
 
-        hour, minute, embedded_day, time_notes = parse_time(raw("发生时间"), book.datemode)
+        hour, minute, embedded_day, time_notes = parse_time(raw("发生时间"), datemode)
         if date_clock and hour is None:
             hour, minute = date_clock
             time_notes.append("发生时间空着，改用发生日期单元格里的时分")
@@ -942,6 +999,25 @@ def build_records(source_path, expected_year=2021):
                     problems_here.append(("隐患点编号错位", "TYBH", identifier_text, "", id_note))
         else:
             identifier = ""
+            remark = str(raw("备注"))
+            found_id = re.search(r"统一编号\s*(\d{6,20})", remark)
+            if found_id:
+                identifier = found_id.group(1)
+                problems_here.append((
+                    "备注中的统一编号",
+                    "TYBH",
+                    remark,
+                    identifier,
+                    "源表没有隐患点编号列，从备注提取统一编号",
+                ))
+            elif re.fullmatch(r"[\u4e00-\u9fff]{2,4}", remark) and not str(raw("复核人")).strip():
+                problems_here.append((
+                    "尾部列疑似错位",
+                    "备注",
+                    remark,
+                    "",
+                    "备注是人名且复核人为空，疑似填表人、复核人左移。标准字段未使用这些列",
+                ))
 
         cause, cause_note = normalize_cause(raw("具体原因"))
         if not cause:
@@ -1120,7 +1196,7 @@ def build_records(source_path, expected_year=2021):
             "源表行号": "",
             "字段代码": "TYBH",
             "字段名称": "统一编号",
-            "原因": "源调查表没有隐患点编号字段，统一编号整列留空",
+            "原因": "源调查表没有隐患点编号字段。备注里写明统一编号的已提取，其余留空",
             "县": "",
             "具体地点": "",
         })
@@ -1304,6 +1380,16 @@ def processing_notes(records, problems, missing, shifted, expected_year=2021, na
         ("缺失条数", "%d（含全表字段说明）" % len(missing)),
         ("问题类型", "；".join("%s %d" % (name, problem_counts[name]) for name in problem_counts)),
     ]
+    if expected_year == 2018:
+        lines.extend([
+            ("与2019相同", "没有 X、Y 列，投影只靠经纬度；没有隐患点编号列；地点列名是乡镇、村组及具体地点；没有监测预警和是否成功避让，因此没有后两年的那两种列错位"),
+            ("2018年单独处理", "1 条市名“湘西州”改成“湘西土家族苗族自治州”。备注写明统一编号的提取为统一编号。片区、林场开头的地点按乡级拆出。“三、五组”拆成两个组"),
+            ("坐标", "276 条经纬度都是度分秒文本，没有对调，没有紧凑数字，没有分秒大于等于 60。已换成十进制度并投影"),
+            ("尾部列", "3 行备注是人名且复核人为空，疑似尾部列左移。受灾对象备注有时重复了主要受灾对象。这两列不进入标准表"),
+            ("灾情与规模", "灾情等级与伤亡、损失不一致的记录保留源表等级。地面沉降面积按标注的 km² 分级，最大 40 km²，未达到 100 km² 的异常线。本年没有地裂缝"),
+            ("合计核对", "记录 276 条，死亡合计 9 人，失踪 1 人，直接损失 6564.5 万元，与工作簿透视表总计一致"),
+            ("未入库表", "“市县”下拉菜单和 Sheet2 透视表不是逐条灾情，未写入成果"),
+        ])
     if expected_year == 2019:
         lines.extend([
             ("与后两年相同", "度分秒换成十进制度；省名补成湖南省；乡、村、组从地点拆出；灾害规模按灾种换成等级；诱发因素按词表归并；遥感和滑坡结构字段整列留空；平面坐标用 CGCS2000 三度带"),
@@ -1407,6 +1493,8 @@ def main(argv):
     out_dir = Path(argv[3]) if len(argv) > 3 else DEFAULT_OUT
     if len(argv) > 4:
         expected_year = int(argv[4])
+    elif "2018" in source.name:
+        expected_year = 2018
     elif "2019" in source.name:
         expected_year = 2019
     elif "2020" in source.name:
