@@ -191,9 +191,16 @@ def parse_dms(text):
     )
     for char in "′’＇´ˊʹˈ＇｀ˋ`":
         compact = compact.replace(char, "'")
-    for char in "″“”＂〃〞〟":
+    for char in "″“”＂〃〞〟ʺ":
         compact = compact.replace(char, '"')
     compact = compact.replace("分", "'").replace("秒", '"').replace("''", '"')
+    # 29°28°07.2″：第二个度符号实际是分。
+    compact = re.sub(r"°(\d+(?:\.\d*)?)°", r"°\1'", compact, count=1)
+    # 113°92.64.47″：分符号写成了点。
+    dotted_minute = re.fullmatch(r"(\d+)°(\d+)\.(\d+)\.(\d+)\"?", compact)
+    if dotted_minute:
+        degrees, minutes, second_int, second_frac = dotted_minute.groups()
+        compact = "%s°%s'%s.%s\"" % (degrees, minutes, second_int, second_frac)
     # 28″57′39″：度符号写成了秒符号。29′00′39″：缺度符号。
     misplaced_degree = re.fullmatch(r"(\d+)\"(\d+)'(\d+)\"?", compact)
     if misplaced_degree and "°" not in compact:
@@ -311,9 +318,11 @@ def choose_coordinates(lon_text, lat_text, x_value, y_value):
             "纬度照抄了经度，没有另一套坐标可回退，经纬度留空",
         ))
 
-    if lon_dms is None:
+    lon_text_present = str(lon_text).strip() not in ("", "None")
+    lat_text_present = str(lat_text).strip() not in ("", "None")
+    if lon_dms is None and lon_text_present:
         issues.append(("度分秒无法解析", "经度坐标", str(lon_text), "", "经度坐标不能换算成十进制度"))
-    if lat_dms is None:
+    if lat_dms is None and lat_text_present:
         issues.append(("度分秒无法解析", "纬度坐标", str(lat_text), "", "纬度坐标不能换算成十进制度"))
     if "packed" in (lon_kind, lat_kind):
         issues.append((
@@ -398,7 +407,8 @@ def choose_coordinates(lon_text, lat_text, x_value, y_value):
                 "度分秒换算后不在湖南省范围内，改用源表十进制 X/Y",
             ))
     else:
-        issues.append(("坐标无法采用", "JD/WD", source, "", "度分秒和 X/Y 都不能得到湖南省范围内的经纬度"))
+        if lon_text_present or lat_text_present:
+            issues.append(("坐标无法采用", "JD/WD", source, "", "度分秒和 X/Y 都不能得到湖南省范围内的经纬度"))
         return None, None, issues
 
     if (
@@ -1459,6 +1469,15 @@ def processing_notes(records, problems, missing, shifted, expected_year=2021, na
         ("缺失条数", "%d（含全表字段说明）" % len(missing)),
         ("问题类型", "；".join("%s %d" % (name, problem_counts[name]) for name in problem_counts)),
     ]
+    if expected_year == 2015:
+        lines.extend([
+            ("与2016相同", "没有 X、Y 列，投影只靠经纬度；没有隐患点编号列；地点列是乡镇、村组及具体地点；没有监测预警和是否成功避让列"),
+            ("坐标", "空着的经纬度只记缺失，不当成解析失败。能认出的符号错误已换算，包括秒符号ʺ、第二个度符号当分、分符号写成点。分或秒大于等于 60 的已进位。换算后仍不在湖南的留空，没有改猜"),
+            ("时间", "有 1 条日期在 2014 年，按原日期保留。直接经济损失有 1 格是空格，留空"),
+            ("灾情与规模", "灾情等级与伤亡、损失不一致的保留源表等级。地裂缝有 1 条数值按千米和按米等级不同，规模等级留空"),
+            ("合计核对", "记录 2323 条，死亡合计 18 人，失踪 0 人，直接损失 43363.46 万元，与工作簿 Sheet4 透视表总计一致"),
+            ("未入库表", "“市县”下拉菜单和 Sheet4 透视表不是逐条灾情，未写入成果"),
+        ])
     if expected_year == 2016:
         lines.extend([
             ("与2017相同", "没有 X、Y 列，投影只靠经纬度；没有隐患点编号列；地点列是乡镇、村组及具体地点；没有监测预警和是否成功避让列"),
@@ -1591,6 +1610,8 @@ def main(argv):
     out_dir = Path(argv[3]) if len(argv) > 3 else DEFAULT_OUT
     if len(argv) > 4:
         expected_year = int(argv[4])
+    elif "2015" in source.name:
+        expected_year = 2015
     elif "2016" in source.name:
         expected_year = 2016
     elif "2017" in source.name:

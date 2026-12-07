@@ -40,6 +40,8 @@ class CoordinateTests(unittest.TestCase):
         self.assertAlmostEqual(parse_dms("113.02′54″"), 113 + 2 / 60 + 54 / 3600, places=6)
         self.assertAlmostEqual(parse_dms("28″57′39″"), 28 + 57 / 60 + 39 / 3600, places=6)
         self.assertAlmostEqual(parse_dms("29′00′39″"), 29 + 39 / 3600, places=6)
+        self.assertAlmostEqual(parse_dms("112°31′22ʺ"), 112 + 31 / 60 + 22 / 3600, places=6)
+        self.assertAlmostEqual(parse_dms("29°28°07.2″"), 29 + 28 / 60 + 7.2 / 3600, places=6)
 
     def test_missing_longitude_hundreds(self):
         jd, wd, issues = choose_coordinates("11°38′26″", "27°35′39″", "", "")
